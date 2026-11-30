@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './style/guiar.css';
 import {
   SUPPORTED_LANGUAGES,
@@ -7,12 +7,19 @@ import {
   saveLanguage,
 } from './services/i18n';
 import {
-  clearTrailSession,
-  loadBasePoint,
-  loadBreadcrumbs,
-  saveBasePoint,
-  saveBreadcrumbs,
-} from './services/storage';
+  clearSessionData,
+  enqueueTelemetryBatch,
+  getActiveSession,
+  getPendingSyncCount,
+  getQualityTier,
+  getSessionBreadcrumbs,
+  markPendingQueueSynced,
+  recordBreadcrumb,
+  saveSessionBase,
+} from './services/db';
+
+const SESSION_ID = 'default-trail';
+const BATCH_SIZE = 5;
 
 const SAMPLE_TRAILS = [
   {
@@ -81,11 +88,13 @@ function formatDistance(meters) {
   return `${(meters / 1000).toFixed(2)} km`;
 }
 
-function classifySignalQuality(accuracyMeters) {
-  if (accuracyMeters == null || Number.isNaN(accuracyMeters)) return 'Sin dato';
-  if (accuracyMeters <= 15) return `Óptima (±${Math.round(accuracyMeters)} m)`;
-  if (accuracyMeters <= 25) return `Aceptable (±${Math.round(accuracyMeters)} m)`;
-  return `Baja / Quebrada (±${Math.round(accuracyMeters)} m)`;
+function formatSignalLabel(accuracyMeters) {
+  const tier = getQualityTier(accuracyMeters);
+  if (tier === 'unknown') return 'Sin dato GPS';
+  const rounded = Math.round(accuracyMeters);
+  if (tier === 'optimal') return `Óptima (±${rounded} m)`;
+  if (tier === 'acceptable') return `Aceptable (±${rounded} m)`;
+  return `Baja / Quebrada (±${rounded} m)`;
 }
 
 export default function App() {
@@ -100,14 +109,34 @@ export default function App() {
   const [currentPos, setCurrentPos] = useState(null);
   const [gpsError, setGpsError] = useState('');
   const [heading, setHeading] = useState(0);
-  const [basePoint, setBasePoint] = useState(() => loadBasePoint());
-  const [breadcrumbs, setBreadcrumbs] = useState(() => loadBreadcrumbs());
+  const [basePoint, setBasePoint] = useState(null);
+  const [breadcrumbs, setBreadcrumbs] = useState([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [syncMessage, setSyncMessage] = useState('');
   const [cameraActive, setCameraActive] = useState(false);
   const [sosModalOpen, setSosModalOpen] = useState(false);
   const [provinceFilter, setProvinceFilter] = useState('Todas');
 
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const lastBreadcrumbRef = useRef(null);
+  const isRecordingRef = useRef(false);
+
+  const refreshOfflineState = useCallback(async () => {
+    const [session, points, pendingCount] = await Promise.all([
+      getActiveSession(SESSION_ID),
+      getSessionBreadcrumbs(SESSION_ID),
+      getPendingSyncCount(),
+    ]);
+    setBasePoint(session?.basePoint ?? null);
+    setBreadcrumbs(points);
+    setPendingSyncCount(pendingCount);
+    lastBreadcrumbRef.current = points.length ? points[points.length - 1] : null;
+  }, []);
+
+  useEffect(() => {
+    refreshOfflineState();
+  }, [refreshOfflineState]);
 
   useEffect(() => {
     saveLanguage(lang);
@@ -124,7 +153,7 @@ export default function App() {
     };
   }, []);
 
-  // Geolocalización y registro de hitos cada ~15 m sin descartar puntos en zonas difíciles
+  // Geolocalización y persistencia en IndexedDB cada ~15 m sin descartar lecturas degradadas
   useEffect(() => {
     if (!('geolocation' in navigator)) {
       setGpsError('Geolocalización no disponible en este dispositivo.');
@@ -132,29 +161,46 @@ export default function App() {
     }
 
     const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
+      async (pos) => {
         setGpsError('');
         const nextPoint = {
           lat: pos.coords.latitude,
           lon: pos.coords.longitude,
           alt: pos.coords.altitude,
           accuracy: pos.coords.accuracy,
+          altitudeAccuracy: pos.coords.altitudeAccuracy,
           heading: pos.coords.heading,
+          speed: pos.coords.speed,
           timestamp: pos.timestamp || Date.now(),
         };
         setCurrentPos(nextPoint);
 
-        setBreadcrumbs((prev) => {
-          if (!prev.length) return prev;
-          const last = prev[prev.length - 1];
-          const moved = haversineMeters(last.lat, last.lon, nextPoint.lat, nextPoint.lon);
-          if (moved >= 15) {
-            const updated = [...prev, nextPoint];
-            saveBreadcrumbs(updated);
-            return updated;
+        const last = lastBreadcrumbRef.current;
+        if (!last || isRecordingRef.current) return;
+
+        const moved = haversineMeters(last.lat, last.lon, nextPoint.lat, nextPoint.lon);
+        if (moved >= 15) {
+          isRecordingRef.current = true;
+          try {
+            const saved = await recordBreadcrumb(SESSION_ID, nextPoint, {
+              isOnline: navigator.onLine,
+            });
+            lastBreadcrumbRef.current = saved;
+            const updatedList = await getSessionBreadcrumbs(SESSION_ID);
+            setBreadcrumbs(updatedList);
+
+            if (updatedList.length % BATCH_SIZE === 0) {
+              const recentSlice = updatedList.slice(-BATCH_SIZE);
+              await enqueueTelemetryBatch({
+                sessionId: SESSION_ID,
+                points: recentSlice,
+              });
+              setPendingSyncCount(await getPendingSyncCount());
+            }
+          } finally {
+            isRecordingRef.current = false;
           }
-          return prev;
-        });
+        }
       },
       (err) => {
         setGpsError(err.message || 'No se pudo obtener posición GPS.');
@@ -176,9 +222,7 @@ export default function App() {
         setHeading(event.webkitCompassHeading);
         return;
       }
-      if (event.absolute && typeof event.alpha === 'number') {
-        setHeading((360 - event.alpha) % 360);
-      } else if (typeof event.alpha === 'number') {
+      if (typeof event.alpha === 'number') {
         setHeading((360 - event.alpha) % 360);
       }
     };
@@ -262,23 +306,53 @@ export default function App() {
     return `${diff >= 0 ? '+' : ''}${diff} m`;
   }, [currentPos, basePoint]);
 
-  function handleSetBase() {
+  async function handleSetBase() {
     if (!currentPos) return;
-    const origin = { ...currentPos, savedAt: Date.now() };
-    setBasePoint(origin);
-    saveBasePoint(origin);
-    const initialList = [origin];
-    setBreadcrumbs(initialList);
-    saveBreadcrumbs(initialList);
+    const origin = { ...currentPos, timestamp: Date.now() };
+    await clearSessionData(SESSION_ID);
+    await saveSessionBase(SESSION_ID, origin);
+    const firstPoint = await recordBreadcrumb(SESSION_ID, origin, { isOnline });
+    await enqueueTelemetryBatch({ sessionId: SESSION_ID, points: [firstPoint] }, 'session_start');
+    await refreshOfflineState();
     window.alert(t.baseFixedAlert);
   }
 
-  function handleResetTrail() {
+  async function handleResetTrail() {
     if (!window.confirm(t.resetConfirm)) return;
-    clearTrailSession();
+    await clearSessionData(SESSION_ID);
     setBasePoint(null);
     setBreadcrumbs([]);
+    lastBreadcrumbRef.current = null;
     setCameraActive(false);
+  }
+
+  async function handleOpenSos() {
+    setSosModalOpen(true);
+    await enqueueTelemetryBatch(
+      {
+        sessionId: SESSION_ID,
+        position: currentPos,
+        basePoint,
+        breadcrumbsCount: breadcrumbs.length,
+        triggeredAt: Date.now(),
+      },
+      'sos_alert'
+    );
+    setPendingSyncCount(await getPendingSyncCount());
+  }
+
+  async function handleManualSync() {
+    if (!isOnline) {
+      setSyncMessage('Sin conexión: los lotes siguen resguardados en IndexedDB.');
+      return;
+    }
+    const syncedCount = await markPendingQueueSynced();
+    await refreshOfflineState();
+    setSyncMessage(
+      syncedCount > 0
+        ? `Sincronización local completada (${syncedCount} lote(s) marcados).`
+        : 'No hay lotes pendientes por sincronizar.'
+    );
   }
 
   const filteredTrails = useMemo(() => {
@@ -318,11 +392,7 @@ export default function App() {
             ))}
           </div>
 
-          <button
-            type="button"
-            className="guiar-sos-pill"
-            onClick={() => setSosModalOpen(true)}
-          >
+          <button type="button" className="guiar-sos-pill" onClick={handleOpenSos}>
             {t.sosButton}
           </button>
         </div>
@@ -346,9 +416,9 @@ export default function App() {
           {activeTab === 'inicio' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <section className="guiar-card">
-                <p style={{ margin: '0 0 6px', fontSize: 12, fontWeight: 700, opacity: 0.75 }}>
+                <p style={{ margin: '0 0 6px', fontSize: 12, fontWeight: 700, opacity: 0.8 }}>
                   {isOnline ? 'Conexión detectada' : 'Sin señal · Modo local activo'} ·{' '}
-                  {classifySignalQuality(currentPos?.accuracy)}
+                  {formatSignalLabel(currentPos?.accuracy)}
                 </p>
                 <h1 style={{ margin: '0 0 8px', fontSize: 26 }}>{t.heroTitle}</h1>
                 <p style={{ margin: '0 0 16px', lineHeight: 1.5 }}>{t.heroSubtitle}</p>
@@ -376,7 +446,8 @@ export default function App() {
                   <p style={{ margin: 0, fontSize: 14 }}>
                     Base: <strong>{basePoint ? 'Fijada' : 'Sin fijar'}</strong> ·{' '}
                     {t.waypointsLabel}:{' '}
-                    <strong className="guiar-tabular">{breadcrumbs.length}</strong>
+                    <strong className="guiar-tabular">{breadcrumbs.length}</strong> · Lotes
+                    pendientes: <strong className="guiar-tabular">{pendingSyncCount}</strong>
                   </p>
                 </div>
                 <div className="guiar-card">
@@ -415,10 +486,7 @@ export default function App() {
                       {trail.province} · {trail.status}
                     </div>
                     <h2 style={{ margin: '6px 0 8px', fontSize: 17 }}>{trail.name}</h2>
-                    <p
-                      className="guiar-tabular"
-                      style={{ margin: '0 0 12px', fontSize: 13 }}
-                    >
+                    <p className="guiar-tabular" style={{ margin: '0 0 12px', fontSize: 13 }}>
                       Distancia: <strong>{trail.distanceKm}</strong> · Desnivel:{' '}
                       <strong>{trail.elevationGain}</strong> · Dificultad:{' '}
                       <strong>{trail.difficulty}</strong>
@@ -449,17 +517,15 @@ export default function App() {
                   }}
                 >
                   <span style={{ fontSize: 12, fontWeight: 700 }}>
-                    GPS: {classifySignalQuality(currentPos?.accuracy)}
+                    GPS: {formatSignalLabel(currentPos?.accuracy)}
                   </span>
                   <span style={{ fontSize: 12, fontWeight: 700 }}>
-                    {isOnline ? 'Online' : 'Offline local'}
+                    {isOnline ? 'Online' : 'Offline · IndexedDB'}
                   </span>
                 </div>
 
                 {gpsError && (
-                  <p style={{ margin: '0 0 12px', color: '#FCA5A5', fontSize: 13 }}>
-                    {gpsError}
-                  </p>
+                  <p style={{ margin: '0 0 12px', color: '#FCA5A5', fontSize: 13 }}>{gpsError}</p>
                 )}
 
                 <div
@@ -494,13 +560,7 @@ export default function App() {
                     />
                   )}
 
-                  <div
-                    style={{
-                      position: 'relative',
-                      zIndex: 2,
-                      textAlign: 'center',
-                    }}
-                  >
+                  <div style={{ position: 'relative', zIndex: 2, textAlign: 'center' }}>
                     <div
                       style={{
                         fontSize: 56,
@@ -563,11 +623,7 @@ export default function App() {
                   >
                     {cameraActive ? t.cameraOn : t.cameraOff}
                   </button>
-                  <button
-                    type="button"
-                    className="guiar-btn-secondary"
-                    onClick={handleResetTrail}
-                  >
+                  <button type="button" className="guiar-btn-secondary" onClick={handleResetTrail}>
                     {t.resetTrip}
                   </button>
                 </div>
@@ -579,17 +635,24 @@ export default function App() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <section className="guiar-card">
                 <h1 style={{ margin: '0 0 8px', fontSize: 22 }}>{t.navMochila}</h1>
-                <p style={{ margin: '0 0 12px', fontSize: 14 }}>
+                <p style={{ margin: '0 0 10px', fontSize: 14 }}>
                   Estado de red: <strong>{isOnline ? 'En línea' : 'Sin señal (offline)'}</strong>
                 </p>
-                <p className="guiar-tabular" style={{ margin: '0 0 12px', fontSize: 14 }}>
-                  Punto de partida guardado: <strong>{basePoint ? 'Sí' : 'No'}</strong> ·{' '}
-                  {t.waypointsLabel}: <strong>{breadcrumbs.length}</strong>
+                <p className="guiar-tabular" style={{ margin: '0 0 10px', fontSize: 14 }}>
+                  Base guardada en IndexedDB: <strong>{basePoint ? 'Sí' : 'No'}</strong> ·{' '}
+                  {t.waypointsLabel}: <strong>{breadcrumbs.length}</strong> · Lotes en cola:{' '}
+                  <strong>{pendingSyncCount}</strong>
                 </p>
-                <p style={{ margin: 0, fontSize: 13, opacity: 0.85 }}>
-                  Los hitos se guardan localmente en el dispositivo sin interrumpir el recorrido si
-                  se corta la señal.
+                <p style={{ margin: '0 0 14px', fontSize: 13, opacity: 0.85 }}>
+                  Todos los puntos se conservan localmente en IndexedDB con su nivel de precisión
+                  estimada, incluso en quebradas o bajo cobertura vegetal densa.
                 </p>
+                <button type="button" className="guiar-btn-primary" onClick={handleManualSync}>
+                  Sincronizar lotes pendientes
+                </button>
+                {syncMessage && (
+                  <p style={{ margin: '10px 0 0', fontSize: 13, fontWeight: 600 }}>{syncMessage}</p>
+                )}
               </section>
             </div>
           )}
@@ -631,12 +694,13 @@ export default function App() {
             </h2>
             <p className="guiar-tabular" style={{ margin: '0 0 12px', fontSize: 13 }}>
               {currentPos
-                ? `Lat: ${currentPos.lat.toFixed(5)} · Lon: ${currentPos.lon.toFixed(5)} · ${classifySignalQuality(currentPos.accuracy)}`
+                ? `Lat: ${currentPos.lat.toFixed(5)} · Lon: ${currentPos.lon.toFixed(5)} · ${formatSignalLabel(currentPos.accuracy)}`
                 : 'Esperando lectura GPS actual...'}
             </p>
             <p style={{ margin: '0 0 16px', fontSize: 13, lineHeight: 1.45 }}>
-              Si no hay señal, mantené la calma, conservá batería y comunicá tus coordenadas a los
-              canales oficiales o de emergencia apenas tengas cobertura.
+              Evento SOS registrado en la cola local de IndexedDB ({pendingSyncCount} lote(s)
+              pendiente(s)). Si no hay señal, mantené la calma, conservá batería y comunicá tus
+              coordenadas apenas recuperes cobertura.
             </p>
             <button
               type="button"
