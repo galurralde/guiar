@@ -289,4 +289,162 @@ h3,
   .guiar-card-dark h3 {
     color: #f4f8f6;
   }
+  /* 1. Contraste garantizado en tarjetas claras y oscuras */
+  .guiar-card,
+  .guiar-card h1,
+  .guiar-card h2,
+  .guiar-card h3,
+  .guiar-card p,
+  .guiar-card span,
+  .guiar-card strong {
+    color: #14362e !important;
+  }
+
+  .guiar-card-dark,
+  .guiar-card-dark h1,
+  .guiar-card-dark h2,
+  .guiar-card-dark h3,
+  .guiar-card-dark p,
+  .guiar-card-dark span {
+    color: #f4f8f6 !important;
+  }
+
+  /* Mantener texto oscuro dentro de las mini-tarjetas claras que están dentro de Retorno */
+  .guiar-card-dark .guiar-card,
+  .guiar-card-dark .guiar-card div,
+  .guiar-card-dark .guiar-card strong {
+    color: #14362e !important;
+  }
+
+  /* 2. Ajuste responsivo del encabezado en pantallas angostas (móvil < 520px) */
+  @media (max-width: 520px) {
+    .guiar-topbar {
+      padding: 10px 12px;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+
+    .guiar-brand-title {
+      font-size: 18px;
+      line-height: 1.1;
+    }
+
+    .guiar-brand-sub {
+      font-size: 11px;
+      line-height: 1.2;
+    }
+
+    .guiar-topbar-actions {
+      gap: 6px;
+      flex-wrap: nowrap;
+    }
+
+    .guiar-lang-group {
+      padding: 2px;
+    }
+
+    .guiar-lang-btn {
+      padding: 4px 7px;
+      font-size: 11px;
+      min-width: auto;
+      min-height: 30px;
+    }
+
+    .guiar-sos-pill {
+      padding: 6px 10px;
+      font-size: 12px;
+      min-height: 34px;
+      white-space: nowrap;
+    }
+
+    .guiar-main {
+      padding: 12px 12px 84px;
+    }
+  }
+}
+/* Contraste forzado para todos los textos sobre tarjetas claras */
+.guiar-card,
+.guiar-card h1,
+.guiar-card h2,
+.guiar-card h3,
+.guiar-card p,
+.guiar-card span,
+.guiar-card strong,
+.guiar-card div {
+  color: #14362e !important;
+}
+
+.guiar-card-dark,
+.guiar-card-dark h1,
+.guiar-card-dark h2,
+.guiar-card-dark h3,
+.guiar-card-dark p,
+.guiar-card-dark span {
+  color: #f4f8f6 !important;
+}
+
+.guiar-card-dark .guiar-card,
+.guiar-card-dark .guiar-card div,
+.guiar-card-dark .guiar-card strong {
+  color: #14362e !important;
+}
+
+/* Encabezado compacto en móvil (<= 540px) */
+@media (max-width: 540px) {
+  .guiar-topbar {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    flex-wrap: nowrap !important;
+    padding: 8px 10px !important;
+    gap: 6px !important;
+  }
+
+  .guiar-brand {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .guiar-brand-title {
+    font-size: 16px !important;
+    line-height: 1.1 !important;
+  }
+
+  .guiar-brand-sub {
+    font-size: 10px !important;
+    line-height: 1.15 !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .guiar-topbar-actions {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    flex-wrap: nowrap !important;
+    gap: 4px !important;
+    flex-shrink: 0;
+  }
+
+  .guiar-lang-group {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    padding: 2px !important;
+  }
+
+  .guiar-lang-btn {
+    padding: 3px 6px !important;
+    font-size: 11px !important;
+    min-height: 28px !important;
+    min-width: auto !important;
+  }
+
+  .guiar-sos-pill {
+    padding: 5px 9px !important;
+    font-size: 11px !important;
+    min-height: 30px !important;
+    white-space: nowrap !important;
+  }
 }
